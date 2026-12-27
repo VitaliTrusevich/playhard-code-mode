@@ -38,6 +38,7 @@ uv --no-config pip install --python "$python" --no-deps --only-binary :all: \
     -r "$source_dir/runtime-requirements.txt"
 # The launcher imports packages directly. Wheel console scripts contain build paths.
 rm -rf -- "$payload/venv/lib/python3.14/site-packages/bin"
+rm -f -- "$payload/venv/lib/python3.14/site-packages/.lock"
 printf 'include-system-site-packages = false\nrelocatable = true\nhermes-pm-built = true\n' > "$payload/venv/pyvenv.cfg"
 install -m 0644 -- "$source_dir/hermes-launch.py" "$payload/libexec/hermes"
 

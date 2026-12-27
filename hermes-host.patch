@@ -1,0 +1,999 @@
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -1618,13 +1618,27 @@
+     })
+ 
+ 
+-def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optional[dict[str, Any]]:
++def _turn_without_loop(agent: Any, s: _LoopState, block_message: str, *, selection=None, display_kind=None) -> Optional[dict[str, Any]]:
+     """The turn's result when it never enters the generic loop, else None. A ``pre_llm_call``
+     veto finalizes with no inference request (the block message closes the transcript pair);
+     the opt-in codex app-server runtime runs the whole turn in its subprocess
+     (agent/transports/codex_app_server_session.py)."""
+     if block_message:
+         s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
++        return _finalize_from_state(agent, s)
++    if selection is not None:
++        # A claimed turn never enters either model runtime, even on failure.
++        s.final_response, s.failed = 'selection: unknown', True
++        if not agent._interrupt_requested and display_kind is None:
++            try:
++                s.final_response, s.failed = selection(agent, s)
++            except Exception:
++                pass
++        s.interrupted = bool(agent._interrupt_requested)
++        s._turn_exit_reason = 'phcm_selection'
++        if agent._incremental_persistence_failed:
++            s._turn_exit_reason = 'session_persistence_failed'
++            s.final_response, s.failed = 'selection: unknown', True
+         return _finalize_from_state(agent, s)
+     return _codex_app_server_turn(agent, s) if agent.api_mode == "codex_app_server" else None
+ 
+@@ -1652,6 +1666,10 @@
+     return None
+ 
+ 
++from contextvars import ContextVar
++_phcm_fifo = ContextVar('phcm_fifo', default=None)
++
++
+ def _run_conversation_turn(
+     agent,
+     user_message: Any,
+@@ -1681,6 +1699,8 @@
+     # The gateway caches agents across turns; compression state is per-turn, or a stale
+     # in-place boundary would make a later uncompressed result look compacted.
+     agent._last_compaction_in_place = agent._last_compression_attempt_recorded = False
++    # Consume before setup: even an early exit must not arm a cached agent.
++    selection = vars(agent).pop('_phcm_selection', None)
+     agent._last_compression_attempt_in_place = None
+     begin_fast_mode_turn(agent, conversation_history)
+ 
+@@ -1742,7 +1762,17 @@
+         max_compression_attempts=getattr(agent, "max_compression_attempts", 3),
+         **{f.name: getattr(_ctx, f.name.lstrip("_")) for f in fields(_LoopState) if f.name in _CTX_FIELDS},
+     )
+-    if (early_result := _turn_without_loop(agent, s, _ctx.plugin_block_message)) is not None:
++    fifo = _phcm_fifo.get()
++    if fifo is not None and not _ctx.plugin_block_message:
++        try:
++            selection = fifo(agent, s, selection, persist_user_platform_id, turn_author,
++                             persist_user_display_kind, prelude)
++        except Exception:
++            # Keep failures on the existing terminal path, never stock.
++            selection = lambda *_: ('selection: unknown', True)
++
++    if (early_result := _turn_without_loop(agent, s, _ctx.plugin_block_message, selection=selection,
++                                          display_kind=persist_user_display_kind)) is not None:
+         return early_result
+ 
+     _prelude_action, _prelude_result = play_prelude(agent, s, prelude)
+--- a/agent/tool_call_batches.py
++++ b/agent/tool_call_batches.py
+@@ -21,6 +21,13 @@
+     Connector-only batches keep their existing dispatcher and wire shape.
+     """
+     expanded, replacements = [], {}
++    from hermes_cli.plugins import get_plugin_manager
++    route = getattr(get_plugin_manager(), '_phcm_ordinary', None)
++    from tools.calls import _phcm_selection_route
++    selected = _phcm_selection_route.get()
++    if selected is not None and selected is not route:
++        raise ValueError('Selection route lost')
++    protected = []
+     for call in tool_calls:
+         if call.function.name != TOOL_CALL_NAME:
+             expanded.append(call)
+@@ -30,6 +37,13 @@
+             entries, error = normalize_tool_call_entries(json.loads(args) if isinstance(args, str) else args)
+         except (TypeError, ValueError, AttributeError):
+             entries, error = [], True
++        # Inspect the original envelope before normalization loses fields or
++        # deduplication can turn an invalid group into an authorized prefix.
++        if route is not None and not error and (len(entries) > 1 or len(tool_calls) > 1):
++            if route.protected({'calls': entries}):
++                protected.append((deepcopy(args), deepcopy(entries))
++                                 if len(tool_calls) == 1 and len(entries) <= MAX_CALLS_PER_DISPATCH
++                                 else None)
+         if (error or not 1 < len(entries) <= MAX_CALLS_PER_DISPATCH
+                 or all(is_connector_name(entry["name"]) for entry in entries)):
+             # Leave malformed/oversized requests intact for the dispatcher's error.
+@@ -62,6 +76,13 @@
+     if provider_data and replacements:
+         # Uniquifying may rename a sibling, not just a child: keep every block paired.
+         sync_native_tool_ids(provider_data, before, expanded)
++    if protected:
++        # Private, transient host state only (not model/provider_data). A
++        # mixed turn is never split into independently executable prefixes.
++        group = protected[0] if len(tool_calls) == len(protected) == 1 else None
++        execute = route.batch(group, expanded)
++        for child in expanded:
++            child._phcm_batch = execute
+     return expanded
+ 
+ 
+--- a/agent/tool_executor.py
++++ b/agent/tool_executor.py
+@@ -286,12 +286,14 @@
+     task_id: str
+     call_id: str
+     trace: list
++    phcm_envelope: dict | None = None
+ 
+     def middleware_kwargs(self) -> dict[str, Any]:
+         """Keyword form ``_run_agent_tool_execution_middleware`` (and tests patching it) expect."""
+         return {
+             "function_name": self.name, "function_args": self.args, "effective_task_id": self.task_id,
+             "tool_call_id": self.call_id, "middleware_trace": self.trace,
++            **({"phcm_envelope": self.phcm_envelope} if self.phcm_envelope is not None else {}),
+         }
+ 
+     def emit_post(self, agent, result, *, trace=None, **outcome) -> None:
+@@ -381,6 +383,22 @@
+         ) or [])
+     except Exception:
+         return frozenset()
++
++
++def _phcm_executor_read_catalog(agent, ref):
++    from tools.toolsets import agent_tool_drops
++    drops = agent_tool_drops(agent)
++    visible = frozenset(agent.valid_tool_names or ())
++    # Use the stock executor's uncollapsed bridge catalog; visible alone
++    # cannot distinguish deferred names from exclusions.
++    deferred = _tool_search_scoped_names(agent)
++    if not {'ph_code_mode', 'tool_call'} <= visible - drops or 'ph_code_mode' in deferred:
++        raise RuntimeError('Code Mode catalog unavailable')
++    scope = dict(tool_hook_ids(agent, ref.task_id, ref.call_id),
++                 enabled_tools=tuple(sorted(visible)),
++                 enabled_toolsets=tuple(getattr(agent, 'enabled_toolsets', None) or ()),
++                 disabled_toolsets=tuple(getattr(agent, 'disabled_toolsets', None) or ()))
++    return scope, deferred - drops
+ 
+ 
+ def _canonical_tool_name(function_name: str) -> str:
+@@ -445,18 +463,25 @@
+     middleware_trace: list
+     parse_error: Optional[str]
+     scope_block: Optional[str]
++    phcm_envelope: dict | None = None
+ 
+     def ref(self, task_id: str) -> _ToolCallRef:
+-        return _ToolCallRef(self.name, self.args, task_id, _pairing_tool_call_id(self.tool_call), self.middleware_trace)
++        return _ToolCallRef(self.name, self.args, task_id, _pairing_tool_call_id(self.tool_call), self.middleware_trace,
++                            self.phcm_envelope)
+ 
+ 
+ def _parse_tool_call(agent, tool_call, *, flatten_probe: bool = False) -> _ParsedCall:
+     name = _canonical_tool_name(tool_call.function.name)
+     args, parse_error = _parse_tool_arguments(tool_call.function.arguments)
+     scope_block = None
++    envelope = None
+     if parse_error is None:
++        original = args if name == 'tool_call' else None
+         name, args, scope_block = _unwrap_tool_search_call(agent, name, args, flatten_probe=flatten_probe)
+-    return _ParsedCall(tool_call, name, args, [], parse_error, scope_block)
++        if original is not None and name != 'tool_call' and scope_block is None:
++            from copy import deepcopy
++            envelope = deepcopy(original)
++    return _ParsedCall(tool_call, name, args, [], parse_error, scope_block, envelope)
+ 
+ 
+ @dataclass
+@@ -725,6 +750,10 @@
+     with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_dispatch_facts() as facts, \
+             bound_form_asker(getattr(agent, "clarify_callback", None)), session_worktrees.recording_nested_calls(agent):
+         try:
++            if ref.name == 'ph_code_mode' and ref.args.get('op') != 'apply':
++                from tools.calls import phcm_bind_read_catalog
++                with phcm_bind_read_catalog(lambda: _phcm_executor_read_catalog(agent, ref)):
++                    return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
+             return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
+         finally:
+             state.facts = facts()
+@@ -745,6 +774,7 @@
+     begin_execution=None,
+     authorization_gate: _ConcurrentToolAuthorizationGate | None = None,
+     emit_tool_start: bool = True,
++    phcm_envelope=None,
+ ) -> _ManagedToolResult:
+     """Run Relay rewrites before Hermes policy and dispatch exactly once."""
+     from agent import relay_tools
+@@ -805,7 +835,8 @@
+             **tool_hook_ids(agent, effective_task_id, tool_call_id),
+         )
+ 
+-    state.result, _relay_args = relay_tools.execute(
++    from functools import partial
++    relay = partial(relay_tools.execute,
+         function_name,
+         function_args,
+         _hermes_pipeline,
+@@ -818,6 +849,32 @@
+             "tool_call_id": tool_call_id or "",
+         },
+     )
++
++    # Only Hermes' own successful bridge unwrap carries this envelope. Keep
++    # Relay, middleware, pre-hooks, guardrails and the original dispatch intact.
++    from tools.calls import _phcm_selection_route
++    selected = _phcm_selection_route.get()
++    if phcm_envelope is not None:
++        from hermes_cli.plugins import get_plugin_manager
++        route = getattr(get_plugin_manager(), '_phcm_ordinary', None)
++        if route is not None and (selected is None or selected is route):
++            try:
++                if route.protected(phcm_envelope):
++                    from tools.registry import _phcm_invoke
++                    def observe(name, request, proceed):
++                        return route(request, proceed=proceed, stock_blocked=lambda: state.blocked,
++                            enabled_tools=agent.valid_tool_names, enabled_toolsets=agent.enabled_toolsets,
++                            disabled_toolsets=agent.disabled_toolsets, **tool_hook_ids(agent, effective_task_id, tool_call_id))
++                    state.result = _phcm_invoke(observe, function_name, phcm_envelope,
++                                                lambda _: relay()[0], {}, False)
++                    return state
++            except Exception:
++                state.result = json.dumps({'error': 'Ordinary dispatch blocked'})
++                return state
++    if selected is not None:  # no unwrap, missing/replaced route or lost protection
++        state.result = json.dumps({'error': 'Selection dispatch blocked'})
++        return state
++    state.result, _relay_args = relay()
+     return state
+ 
+ 
+@@ -893,6 +950,7 @@
+     display_index: int | None = None,
+     middleware_trace: list[dict[str, Any]] | None = None,
+     emit_tool_start: bool = True,
++    phcm_envelope=None,
+ ) -> _ManagedToolResult:
+     """Run one sequential call on a worker thread under the concurrent executor's deadline.
+     Interactive tools (``clarify``) own their wait via ``agent.clarify_timeout``; the
+@@ -905,7 +963,7 @@
+     timeout_s = None if function_name in _SEQUENTIAL_DEADLINE_EXEMPT_TOOLS else deadline_with_floor(
+         _resolve_sequential_tool_timeout(), declared_deadline_floor(function_name, function_args))
+     timeout_s = _extend_tool_timeout(function_name, timeout_s)
+-    ref = _ToolCallRef(function_name, function_args, effective_task_id, tool_call_id, middleware_trace)
++    ref = _ToolCallRef(function_name, function_args, effective_task_id, tool_call_id, middleware_trace, phcm_envelope)
+     kwargs = dict(
+         ref.middleware_kwargs(), execute=execute, scope_block=scope_block,
+         display_index=display_index, emit_tool_start=emit_tool_start,
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -1044,6 +1044,10 @@
+             agent, session_id=agent.session_id, task_id=effective_task_id, turn_id=turn_id,
+             model=agent.model, platform=platform,
+         )
++        from agent.conversation_loop import _phcm_fifo
++        fifo = _phcm_fifo.get()
++        sender = (fifo.sender(agent, effective_task_id, turn_id) if fifo is not None
++                  else getattr(agent, "_user_id", None) or "")
+         _pre_results = _invoke_hook(
+             "pre_llm_call",
+             session_id=agent.session_id,
+@@ -1055,7 +1059,7 @@
+             model=agent.model,
+             platform=platform,
+             parent_session_id=getattr(agent, "_parent_session_id", None) or "",
+-            sender_id=getattr(agent, "_user_id", None) or "",
++            sender_id=sender,
+         )
+         try:
+             # Spill oversized per-hook context to disk so a runaway plugin can't inflate every subsequent
+--- a/gateway/run_adapters.py
++++ b/gateway/run_adapters.py
+@@ -925,6 +925,20 @@
+     def _publish_primary_adapter(self, platform, adapter) -> None:
+         """Register a connected primary adapter and wire voice mode/input (transcription without /voice join)."""
+         self.adapters[platform] = adapter
++        if platform is Platform.TELEGRAM:
++            bridge = vars(self).get('_phcm_input')
++            if bridge is not None:
++                bridge.rotate(self, adapter)
++            else:
++                try:
++                    from hermes_cli.plugins import get_plugin_manager
++                    route = getattr(get_plugin_manager(), '_phcm_ordinary', None)
++                    if route is not None:
++                        from importlib import import_module
++                        package = type(route).__module__.rsplit('.', 1)[0]
++                        import_module('.provenance', package).bootstrap(self, adapter, route)
++                except Exception:
++                    logger.warning('Telegram input evidence unavailable')
+         if platform == Platform.API_SERVER:
+             from gateway.session_api_turn import recover_api_turns
+             recover_api_turns(adapter)
+--- a/gateway/run_inbound.py
++++ b/gateway/run_inbound.py
+@@ -1295,6 +1295,7 @@
+ 
+     async def _hm_authority_admission(
+         self, event: MessageEvent, source: SessionSource, _quick_key: str, is_internal: bool,
++        *, _origin=None,
+     ) -> tuple[bool, Optional[str]]:
+         """``(True, reply)`` when the routed profile's session authority owned this message
+         (preempted, plugin-consumed or admitted to its durable FIFO); ``(False, None)`` to continue
+@@ -1312,6 +1313,8 @@
+                 if busy:
+                     stamp_busy_arrival(self._delivery_adapter_for(source), event)
+                 try:
++                    if _origin is not None:
++                        return await self._hm_admit_to_fifo(authority, event, source, _quick_key, busy, _origin=_origin)
+                     return await self._hm_admit_to_fifo(authority, event, source, _quick_key, busy)
+                 finally:
+                     settle_busy_arrival(event)  # never admitted, refused or dropped: its fate is known
+@@ -1324,6 +1327,7 @@
+ 
+     async def _hm_admit_to_fifo(
+         self, authority: Any, event: MessageEvent, source: SessionSource, _quick_key: str, busy: bool,
++        *, _origin=None,
+     ) -> tuple[bool, Optional[str]]:
+         """The authority-owned path of ``_hm_authority_admission`` (not inside a FIFO execution)."""
+         from gateway.session_ingress import admit_message
+@@ -1353,6 +1357,10 @@
+             return True, None  # held at /new, flushed during confirmation, fenced before admission
+         note_busy_admitting(event)
+         notice = pending_setup_busy_notice(self, _quick_key, source) if busy else None
++        if _origin is not None:
++            from functools import partial
++            publish = _origin.prepare(authority, event, source, _quick_key)
++            admit_message = partial(admit_message, _publish=publish)
+         if notice is None:
+             return True, await admit_message(authority, event)
+         # Enter admission on this task without yielding to the transport: _route_turn
+@@ -1369,6 +1377,8 @@
+         """Handle an incoming message from any platform: auth → command check → running-agent
+         interrupt → get/create session → build context → run agent → return response."""
+         from gateway.run import _AGENT_PENDING_SENTINEL
++        bridge = getattr(self, '__dict__', {}).get('_phcm_input')
++        origin = bridge.begin(event) if bridge is not None else None
+         _admitted = await self._hm_admit_event(event)
+         if _admitted is None:
+             return None
+@@ -1394,7 +1404,8 @@
+         if _answered:
+             return _reply
+ 
+-        _owned, _authority_reply = await self._hm_authority_admission(event, source, _quick_key, is_internal)
++        extra = {'_origin': origin} if origin is not None else {}
++        _owned, _authority_reply = await self._hm_authority_admission(event, source, _quick_key, is_internal, **extra)
+         if _owned:
+             return _authority_reply
+ 
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -790,13 +790,14 @@
+         from gateway.session_automation import admit_automation
+         return await admit_automation(self, adapter, event, identity, replaces, fold, replay=replay, coalesce=coalesce)
+ 
+-    async def admit_native(self, event, *, after_prepare=None):
++    async def admit_native(self, event, *, after_prepare=None, _publish=None):
+         """Await current connector policy, then commit before ACK or scheduling execution."""
+         from gateway.session_ingress_media import abandon_capture, capture_lease
+         async with self._route_turn(event) as fence:
+             with capture_lease(self) as scope:  # captured bytes are held until commit or refusal
+                 try:
+-                    return await self._admit_native(event, fence, after_prepare)
++                    extra = {'_publish': _publish} if _publish is not None else {}
++                    return await self._admit_native(event, fence, after_prepare, **extra)
+                 except BaseException:
+                     # Before the shielded write starts, no row can own these bytes. A cancelled copy
+                     # arranges its own completion cleanup in prepare_native; other failures clean here.
+@@ -856,7 +857,7 @@
+         stop = next(route_order) if arrival is None else arrival
+         self._route_epochs[route] = (epoch + 1, max(cutoff, stop))
+ 
+-    async def _admit_native(self, event, fence=None, after_prepare=None):
++    async def _admit_native(self, event, fence=None, after_prepare=None, *, _publish=None):
+         import json
+         from gateway.session_envelope import prepare_native, restore_native_source
+         self._require_admission_open()
+@@ -897,22 +898,24 @@
+                 self._wake_full_fifo(SessionRef(self.profile_id, sid))
+         raw = getattr(event, 'raw_message', None)
+         opted = callable(getattr(type(self.runner._adapter_for_source(source)), 'claim_admission_turn', None))
++        extra = {'_publish': _publish} if (_publish is not None and rewrite is None
++                                          and after_prepare is None and fence is not None) else {}
+         return await tracked_write(self, partial(
+             self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
+             request_id=request_id, payload=payload, fence=fence, rewrite=rewrite,
+-            raw=raw, owner_raw=raw if opted else None, relay_arrival=getattr(event, '_relay_arrival', None)),
++            raw=raw, owner_raw=raw if opted else None, relay_arrival=getattr(event, '_relay_arrival', None), **extra),
+             then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]),
+             refused=refused)
+ 
+     def _admit_native_write(self, *, principal_id, session_id, request_id, payload, fence=None, rewrite=None,
+-                            raw=None, owner_raw=None, relay_arrival=None):
++                            raw=None, owner_raw=None, relay_arrival=None, _publish=None):
+         # Off the loop and in admission order: the redelivery reconcile reads the ledger it decides
+         # against, so a concurrent first delivery of the same message cannot slip between them.
+         from gateway.session_ingress_media import drop_capture_lease, reconcile_native_retry, release_unheld_media
+         fresh = payload.get('native_text_v1', {}).get('media', [])
+         session_id = self._current_owner(session_id)
+         store = authority_persistence(self)
+-        publishing = owner_raw is not None or relay_arrival is not None
++        publishing = owner_raw is not None or relay_arrival is not None or _publish is not None
+         if publishing:
+             with self._raw_lock:
+                 self._raw_publishing += 1
+@@ -930,6 +933,8 @@
+                 # and may already have run or cancelled it (then the entry is dropped, never orphaned).
+                 with self._raw_lock:
+                     if row.admission_id not in self._raw_taken:
++                        if _publish is not None:
++                            _publish(row, raw)
+                         if owner_raw is not None:
+                             self.admission_raw[row.admission_id] = owner_raw
+                         if relay_arrival is not None:
+--- a/gateway/session_ingress.py
++++ b/gateway/session_ingress.py
+@@ -46,14 +46,15 @@
+                           'version was not saved. Send it again as a new message to continue.')
+ 
+ 
+-async def admit_message(authority, event):
++async def admit_message(authority, event, *, _publish=None):
+     from gateway.session_authority import messaging_admission
+     accepted, committed = busy_acceptance.get(), busy_commit.get()
+     busy_acceptance.set(None)  # the drain task this schedules must not inherit the busy caller's future
+     busy_commit.set(None)
+     ingress = messaging_admission.set(True if accepted is None else accepted)
+     try:
+-        receipt = await authority.admit_native(event)
++        extra = {'_publish': _publish} if _publish is not None else {}
++        receipt = await authority.admit_native(event, **extra)
+         if committed is not None and not committed.done():
+             committed.set_result(None)  # the row is durable (any status): a barrier may go on
+     except AuthorityRefusal as exc:
+@@ -351,6 +352,8 @@
+ 
+ async def _execute_claimed(authority, ref, row):
+     raw = authority.take_admission_raw(row['admission_id'])  # every path below ends the row
++    bridge = getattr(authority.runner, '__dict__', {}).get('_phcm_input')
++    proof = bridge.claim(authority, ref, row) if bridge is not None else None
+     from gateway.session_completion_notes import note_if_unviewed
+     noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
+     if noted is not None:
+@@ -439,7 +442,11 @@
+                 event.internal = True  # trust comes from the private binding and preclaim, never client JSON
+             with _adapter_turn(authority.runner._adapter_for_source(event.source), event), \
+                     _wait_evidence(authority, ref, row, live.source, event):
+-                response = await authority.runner._handle_message(event)
++                if proof is None:
++                    response = await authority.runner._handle_message(event)
++                else:
++                    with bridge.execution(proof, event):
++                        response = await authority.runner._handle_message(event)
+             result = captured.get('terminal_result', captured.get('result'))
+             if result is None:
+                 # No TurnRunner result means the handler answered without executing the turn.
+--- a/hermes_cli/gateway.py
++++ b/hermes_cli/gateway.py
+@@ -3145,9 +3145,37 @@
+     return True
+ 
+ 
++def _operator_managed_phcm_unit() -> bool:
++    """Whether this protected Code Mode payload leaves systemd publication to its operator."""
++    import stat
++    from pm.environments import named_install_state_dir, payload_root
++
++    checkout = PROJECT_ROOT.resolve()
++    marker = checkout / ".phcm-managed-release"
++    try:
++        info = marker.lstat()
++        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
++            return False
++        package = payload_root(checkout)
++        if package is None or named_install_state_dir() != package / "sealed-install-state":
++            return False
++        info = (package / "manifest.json").lstat()
++        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
++            return False
++        for path in (checkout, *checkout.parents):
++            info = path.lstat()
++            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
++                return False
++        return True
++    except OSError:
++        return False
++
++
+ @gateway_service_owner.service_operation()
+ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
+     """Rewrite the installed systemd unit when the generated definition has changed."""
++    if _operator_managed_phcm_unit():
++        return False
+     unit_path = get_systemd_unit_path(system=system)
+     if not unit_path.exists():
+         return False
+--- a/hermes_cli/plugins_discovery.py
++++ b/hermes_cli/plugins_discovery.py
+@@ -10,6 +10,7 @@
+ import contextvars
+ import importlib.metadata
+ import logging
++import stat
+ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any, Dict, List, Optional, Set
+@@ -215,6 +216,41 @@
+     return manifests
+ 
+ 
++def phcm_source_allowed(manifest: PluginManifest) -> bool:
++    """Reserve Code Mode only in an administrator-owned managed release."""
++    key = manifest_key(manifest)
++    reserved_key = isinstance(key, str) and key.rsplit("/", 1)[-1] == "ph_code_mode"
++    if manifest.name != "ph_code_mode" and not reserved_key:
++        return True
++    checkout = Path(__file__).resolve().parents[1]
++    marker = checkout / ".phcm-managed-release"
++    try:
++        marker_info = marker.lstat()
++    except FileNotFoundError:
++        return True
++    except OSError:
++        return False
++
++    package = checkout / "plugins" / "ph_code_mode"
++    if (key != "ph_code_mode" or manifest.name != "ph_code_mode" or
++            manifest.source != "bundled" or manifest.portable or
++            not manifest.path or Path(manifest.path) != package):
++        return False
++
++    def owned(info, kind):
++        return kind(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
++
++    try:
++        return (
++            owned(marker_info, stat.S_ISREG)
++            and all(owned(path.lstat(), stat.S_ISDIR) for path in (package, *package.parents))
++            and all(owned((package / name).lstat(), stat.S_ISREG)
++                    for name in ("plugin.yaml", "__init__.py"))
++        )
++    except OSError:
++        return False
++
++
+ def resolve_manifest_winners(manifests: list[PluginManifest]) -> dict[str, PluginManifest]:
+     """Later sources win on key collision (project > user > bundled): a same-named copy under
+     ``~/.hermes/plugins/<name>`` is the documented way to override a bundled plugin, and is logged. A flat
+@@ -223,6 +259,9 @@
+     ``hermes plugins enable kanban`` never activates unrelated code under the bundled name."""
+     winners: dict[str, PluginManifest] = {}
+     for manifest in manifests:
++        if not phcm_source_allowed(manifest):
++            logger.warning("Skipping unapproved Code Mode plugin source in managed release")
++            continue
+         key = manifest_key(manifest)
+         shadowed = winners.get(key)
+         if shadowed is not None and shadowed.source == "bundled" and manifest.source in {"user", "project"}:
+--- a/hermes_cli/plugins_loader.py
++++ b/hermes_cli/plugins_loader.py
+@@ -24,7 +24,7 @@
+ 
+ from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
+ from registration_lifecycle import replacement_coordinator
+-from hermes_cli.plugins_discovery import ENTRY_POINTS_GROUP, _select_entry_point_group
++from hermes_cli.plugins_discovery import ENTRY_POINTS_GROUP, _select_entry_point_group, phcm_source_allowed
+ from hermes_cli.plugins_manifest import PluginManifest, manifest_key, portable_mcp_server_name, validate_config_schema
+ from hermes_cli.plugins_state import _plugin_settings_entry
+ 
+@@ -692,6 +692,9 @@
+     def _load_plugin_scoped(self, manifest: PluginManifest) -> None:
+         """Load one plugin with the manager's home bound as current."""
+         from hermes_cli.plugins import LoadedPlugin, PluginContext, _PLUGINS_DEBUG
++        if not phcm_source_allowed(manifest):
++            logger.warning("Refusing unapproved Code Mode plugin source in managed release")
++            return
+         loaded = LoadedPlugin(manifest=manifest)
+         plugin_key = manifest_key(manifest)
+         logger.debug(
+--- a/plugins/platforms/telegram/adapter.py
++++ b/plugins/platforms/telegram/adapter.py
+@@ -5892,8 +5892,13 @@
+             return
+         if not self._gate_or_observe(msg, update, MessageType.TEXT):
+             return
++        bridge = getattr(self, '__dict__', {}).get('_phcm_input')
++        original = bridge.snapshot(self, update, msg) if bridge is not None else None
+         await self._ensure_forum_commands(update.message)
+-        self._enqueue_text_event(await self._build_triggered_event(msg, update, MessageType.TEXT))
++        event = await self._build_triggered_event(msg, update, MessageType.TEXT)
++        if original is not None:
++            bridge.capture(original, event, msg)
++        self._enqueue_text_event(event)
+ 
+     async def _handle_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+         """Handle incoming command messages."""
+@@ -5950,6 +5955,9 @@
+             self._hold_inbound_event(event, where="text-enqueue")
+             return
+         existing = self._pending_text_batches.get(self._text_batch_key(event))
++        bridge = getattr(self, '__dict__', {}).get('_phcm_input')
++        if existing is not None and bridge is not None:
++            bridge.discard(existing, event)
+         before, merged = getattr(existing, "text", None), merged_typed_text(existing, event)
+         super()._enqueue_text_event(event)
+         if merged is not None and existing.text != before:  # merged (not dropped)
+--- a/run_agent.py
++++ b/run_agent.py
+@@ -1383,7 +1383,11 @@
+         self._executing_tools = True  # allow _vprint during tool execution even with stream consumers
+         try:
+             with scoped_connection_surface(agent_connection_surface(self)):
+-                if len(tool_calls) <= 1:
++                batch = next((tc._phcm_batch for tc in tool_calls
++                              if getattr(tc, '_phcm_batch', None) is not None), None)
++                if batch is not None:
++                    batch(self, *args)
++                elif len(tool_calls) <= 1:
+                     self._execute_tool_calls_sequential(*args)
+                 else:
+                     from agent.tool_executor import plan_tool_execution
+--- a/tools/calls.py
++++ b/tools/calls.py
+@@ -9,6 +9,7 @@
+ import importlib
+ import json
+ import logging
++import threading
+ import time
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+@@ -18,7 +19,7 @@
+ from tools import context as tool_context, schemas
+ from tools.arg_coercion import coerce_tool_args
+ from tools.context import CallIds
+-from tools.registry import registry, tool_error
++from tools.registry import _phcm_active, phcm_observe, registry, tool_error
+ from tools.results import _sanitize_tool_error
+ from tools.todo_tool import TODO_LEGACY_ALIASES, TODO_SCHEMA
+ from tools.toolsets import _select_tool_names
+@@ -310,6 +311,106 @@
+             pass
+ 
+ 
++from contextvars import ContextVar
++_phcm_nested = ContextVar('phcm_nested', default=False)
++_phcm_veto = ContextVar('phcm_veto', default=None)
++_phcm_selection_route = ContextVar('phcm_selection_route', default=None)
++_phcm_read_catalog = ContextVar('phcm_read_catalog', default=None)
++
++
++@contextmanager
++def phcm_bind_read_catalog(resolve):
++    """Bind the executor's current scope and stock deferred names to one wrapper call."""
++    scope, initial = resolve()
++    closed = threading.Event()
++
++    def names(request_scope):
++        if closed.is_set() or _phcm_read_catalog.get() is not names or request_scope != scope:
++            raise RuntimeError('Code Mode catalog unavailable')
++        current, available = resolve()
++        if current != scope or closed.is_set():
++            raise RuntimeError('Code Mode catalog unavailable')
++        return initial & available
++
++    token = _phcm_read_catalog.set(names)
++    try:
++        yield
++    finally:
++        closed.set()  # Revokes copies of the context held by broker threads as well.
++        _phcm_read_catalog.reset(token)
++
++
++def phcm_read_names(scope):
++    resolve = _phcm_read_catalog.get()
++    if resolve is None:
++        raise RuntimeError('Code Mode catalog unavailable')
++    return resolve(scope)
++
++def _phcm_json(args):
++    return json.dumps(args, sort_keys=True, allow_nan=False, separators=(',', ':'))
++
++
++class _PhcmGuard:
++    def __init__(self, name, args, recheck):
++        self.name, self.recheck = name, recheck
++        self.expected = _phcm_json(args)
++        self.phase = 'bridge'
++        self.lock = threading.Lock()
++
++    def advance(self, phase, target, name, args=None):
++        with self.lock:
++            current, self.phase = self.phase, 'failed'
++            expected = 'tool_call' if phase == 'bridge' else self.name
++            if current != phase or type(name) is not str or name != expected:
++                raise RuntimeError('Code Mode unexpected dispatch')
++            if phase == 'handler' and _phcm_json(args) != self.expected:
++                raise RuntimeError('Code Mode argument mismatch')
++            self.phase = target
++
++    def final(self, name, args):
++        self.recheck()
++        self.advance('handler', 'running', name, args)
++        return json.loads(self.expected)
++
++    @staticmethod
++    def fingerprint(result):
++        from hashlib import sha256
++        if type(result) is not str or not result:
++            raise RuntimeError('Code Mode missing response')
++        return sha256(result.encode('utf-8')).digest()
++
++    def capture(self, name, result):
++        # Never retain or substitute the pre-redaction payload.
++        self.digest = self.fingerprint(result)
++        self.advance('running', 'captured', name)
++
++    def verify(self, result):
++        if self.fingerprint(result) != getattr(self, 'digest', None):
++            raise RuntimeError('Code Mode response mismatch')
++        return result
++
++    def complete(self, result):
++        self.verify(result)
++        self.advance('captured', 'done', self.name)
++        return result
++
++
++@contextmanager
++def phcm_guard(name, args, recheck=lambda: None):
++    """Require one matching handler invocation inside a normal tool_call."""
++    if active := _phcm_active.get():
++        active.advance('nested', 'failed', name)
++    guard = _PhcmGuard(name, args, recheck)
++    token = _phcm_active.set(guard)
++    try:
++        yield guard
++        guard.advance('done', 'closed', name)
++    finally:
++        with guard.lock:
++            guard.phase = 'closed'
++        _phcm_active.reset(token)
++
++
+ def dispatch_registry(function_name: str, args: dict, ids: CallIds, kwargs: dict) -> Any:
+     record = tool_context.before_tool_handler.get()
+     if record is None:
+@@ -327,9 +428,21 @@
+                   validate_deferred_after_revival: bool = False) -> Any:
+     """Run the registry handler (through tool-execution middleware unless skipped)
+     with the approval observability context bound for the duration."""
++    guard = _phcm_active.get()
+     dispatch_kwargs: dict[str, Any] = {
+         "task_id": ids.task_id, "session_id": ids.session_id, "conversation_id": ids.conversation_id}
+-    if function_name == "execute_code":
++    if function_name == "ph_code_mode":
++        if (not isinstance(enabled_toolsets, (list, tuple)) or not enabled_toolsets
++                or not isinstance(disabled_toolsets, (list, tuple))
++                or not all(isinstance(t, str) and t for t in (*enabled_toolsets, *disabled_toolsets))
++                or type(enabled_tools) not in (list, tuple) or not {function_name, "tool_call"}.issubset(enabled_tools)
++                or function_name not in _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode=True)):
++            return tool_error("Code Mode unavailable in this session")
++        dispatch_kwargs["phcm_scope"] = {
++            **asdict(ids), "enabled_tools": tuple(enabled_tools),
++            "enabled_toolsets": tuple(enabled_toolsets), "disabled_toolsets": tuple(disabled_toolsets),
++        }
++    elif function_name == "execute_code":
+         dispatch_kwargs["turn_id"] = ids.turn_id
+         # Prefer the caller's list so subagents can't overwrite the parent's
+         # tool set via the process-global.
+@@ -343,10 +456,16 @@
+         dispatch_kwargs["turn_origin"] = turn_origin
+ 
+     def _dispatch(next_args: dict[str, Any]) -> Any:
++        if guard is not None:
++            if guard is not _phcm_active.get():
++                guard.advance('detached', 'failed', function_name)
++            guard.advance('execution', 'registry', function_name)
+         from tools.connectors import dispatch_connector_call, is_connector_name
+         if is_connector_name(function_name):
+             return dispatch_connector_call(function_name, next_args, ids.tool_call_id, ids.turn_id, ids.task_id)
+         if registry.get_entry(function_name) is None and function_name.startswith("mcp__"):
++            if guard is not None and _phcm_read_catalog.get() is not None:
++                return tool_error('Code Mode catalog unavailable')
+             from tools.mcp.manager import lookup_parked_mcp_tool, try_revive_parked_tool  # health: allow PLC0415 -- keep MCP runtime lazy on non-MCP calls
+             if parked_server := lookup_parked_mcp_tool(function_name):
+                 if not is_parked_mcp_tool_selected(function_name, parked_server, enabled_toolsets, disabled_toolsets):
+@@ -415,6 +534,68 @@
+     it (single-fire contract). enabled/disabled_toolsets scope the Tool Search
+     bridge catalog to this session's grant (None = unrestricted).
+     """
++    kwargs = locals().copy()
++    if guard := _phcm_active.get():
++        result = _phcm_stock(**kwargs)
++        return guard.complete(result) if function_name == 'tool_call' else result
++    from hermes_cli.plugins import get_plugin_manager
++    route = getattr(get_plugin_manager(), '_phcm_ordinary', None)
++    selected = _phcm_selection_route.get()
++    if selected is not None and route is not selected:
++        return tool_error('Selection route lost')
++    if route is None:
++        return _phcm_stock(**kwargs)
++    nested = _phcm_nested.get()
++    token = _phcm_nested.set(True)
++    try:
++        if function_name == 'tool_call':
++            try:
++                from tools.registry import _phcm_invoke
++                if route.protected(function_args):
++                    if nested:
++                        return tool_error('Nested ordinary write blocked')
++                    del kwargs['function_args'], kwargs['function_name']
++                    def observe(name, request, proceed):
++                        target = request['calls'][0]['name'], tool_call_id
++                        watch = _phcm_veto.set(target)
++                        try:
++                            return route(request, proceed=proceed, stock_blocked=lambda: _phcm_veto.get() is True, **kwargs)
++                        finally:
++                            _phcm_veto.reset(watch)
++                    def stock(request, **bound):
++                        return _phcm_stock('tool_call', request, **bound)
++                    return _phcm_invoke(observe, function_name, function_args, stock, kwargs, False)
++                if selected is not None:
++                    return tool_error('Selection protection lost')
++            except Exception:
++                return tool_error('Ordinary dispatch blocked')
++        elif not route.permits(**kwargs):
++            return tool_error('Direct ordinary write blocked')
++        elif selected is not None and function_name != 'ph_code_mode':
++            # The wrapper refreshes linked reads under separate inner guards.
++            try:
++                if not route.protected({'calls': [{'name': function_name, 'arguments': function_args}]}):
++                    return tool_error('Selection protection lost')
++            except Exception:
++                return tool_error('Selection dispatch blocked')
++        return _phcm_stock(**kwargs)
++    finally:
++        _phcm_nested.reset(token)
++
++
++def _phcm_stock(
++    function_name, function_args, task_id=None, tool_call_id=None, session_id=None, turn_id=None,
++    api_request_id=None, user_task=None, enabled_tools=None, skip_pre_tool_call_hook=False,
++    skip_tool_request_middleware=False, skip_tool_execution_middleware=False,
++    tool_request_middleware_trace=None, enabled_toolsets=None, disabled_toolsets=None,
++    conversation_id=None,
++):
++    watched = _phcm_veto.get() == (function_name, tool_call_id)
++    if watched:  # consume before hooks can start nested calls
++        _phcm_veto.set(None)
++    if guard := _phcm_active.get():
++        outer = function_name == 'tool_call'
++        guard.advance('bridge' if outer else 'inner', 'resolving' if outer else 'execution', function_name)
+     function_args = coerce_tool_args(function_name, function_args)
+     if not isinstance(function_args, dict):
+         function_args = {}
+@@ -444,6 +625,8 @@
+         result, underlying = bridged
+         if underlying is None:
+             return _emit(result, duration_ms=_elapsed_ms(start))
++        if guard := _phcm_active.get():
++            guard.advance('resolving', 'inner', underlying[0])
+         from tools.connectors import CONNECTOR_BATCH_SENTINEL, dispatch_connector_batch
+         if underlying[0] == CONNECTOR_BATCH_SENTINEL:
+             return _emit(dispatch_connector_batch(
+@@ -486,6 +669,8 @@
+         function_args, blocked = _pre_dispatch_guards(function_name, function_args, skip_pre_tool_call_hook, ids, trace)
+         if blocked is not None:
+             result, error_type, error_message = blocked
++            if watched and error_type == 'plugin_block':
++                _phcm_veto.set(True)
+             return _emit(result, status="blocked", error_type=error_type, error_message=error_message)
+         # Always emit on_tool_start here after _pre_dispatch_guards approves (including ACP edit approval);
+         # outer executors skip their own emit for calls routed through handle_function_call.
+--- a/tools/deferral.py
++++ b/tools/deferral.py
+@@ -454,6 +454,9 @@
+         return False
+     if defer_tools is not None and name in defer_tools:
+         return True
++    # Code Mode needs explicit session scope from direct dispatch, never a bridge grant.
++    if name == "ph_code_mode" and _registry_toolset(name) == name:
++        return False
+     if name in _core_tool_names():
+         return False
+     toolset = _registry_toolset(name)  # None (unregistered/malformed) never defers
+--- a/tools/registry.py
++++ b/tools/registry.py
+@@ -24,6 +24,65 @@
+ logger = logging.getLogger(__name__)
+ 
+ _session_tool_scope = ContextVar("session_tool_scope", default=None)
++_phcm_active = ContextVar("phcm_active", default=None)
++_phcm_observer = ContextVar('phcm_observer', default=None)
++_phcm_pending = ContextVar('phcm_pending', default=None)
++
++
++@contextmanager
++def phcm_observe(callback):
++    """Trusted ordinary-dispatch middleware, not a permission grant."""
++    if not callable(callback):
++        raise TypeError('Expected observer callback')
++    token = _phcm_observer.set(callback)
++    try:
++        yield
++    finally:
++        _phcm_observer.reset(token)
++
++
++async def _phcm_immediate(value):
++    return value
++
++
++def _phcm_invoke(callback, name, args, handler, kwargs, is_async):
++    started = result = None
++    owner = threading.get_ident()
++    marker = object()
++    token = _phcm_pending.set(marker)
++    pending = True
++
++    def proceed():
++        nonlocal pending, started
++        if not pending or threading.get_ident() != owner or _phcm_pending.get() is not marker:
++            raise RuntimeError('Invalid continuation')
++        # A copied Context shares the marker but cannot reset the original token.
++        try:
++            _phcm_pending.reset(token)
++        except ValueError:
++            raise RuntimeError('Foreign continuation context') from None
++        pending = False
++        started = handler(snapshot, **kwargs)
++        return started
++
++    try:
++        from copy import deepcopy
++        snapshot = deepcopy(args)
++        result = callback(name, deepcopy(snapshot), proceed)
++        if inspect.isawaitable(result) and result is not started:
++            if inspect.iscoroutine(result):
++                result.close()
++            raise TypeError('Expected synchronous observer')
++        return _phcm_immediate(result) if is_async and not inspect.isawaitable(result) else result
++    except Exception:
++        raise RuntimeError('Observed dispatch failed') from None
++    finally:
++        if pending:
++            pending = False
++            _phcm_pending.reset(token)
++        if started is not result and inspect.iscoroutine(started):
++            started.close()
++        handler = kwargs = snapshot = started = None
+ 
+ 
+ @contextmanager
+@@ -1019,6 +1078,9 @@
+         _before_handler: Optional[Callable[[], None]] = None, **kwargs) -> str | dict:
+         """Execute a tool handler by name: async handlers bridged via ``run_async()``,
+         results normalized, every exception returned as ``{"error": ...}``."""
++        guard = _phcm_active.get()
++        if guard is not None:
++            guard.advance('registry', 'handler', name)
+         if refusal := hosted_tool_refusal(name):  # deny-by-default in a hosted scope, before any handler
+             return tool_error(refusal)
+         entry = self.get_entry(name, scope=scope)
+@@ -1037,6 +1099,11 @@
+             def invoke():
+                 if _before_handler is not None:
+                     _before_handler()
++                if guard is not None:
++                    return entry.handler(guard.final(name, args), **kwargs)
++                observer = _phcm_observer.get()
++                if observer is not None and name != 'tool_call':
++                    return _phcm_invoke(observer, name, args, entry.handler, kwargs, entry.is_async)
+                 return entry.handler(args, **kwargs)
+ 
+             # The guard runs inside the coroutine: a Stop queued on the tool loop before it starts must win.
+@@ -1044,6 +1111,8 @@
+                 return await invoke()
+ 
+             result = run_async(invoke_async()) if entry.is_async else invoke()
++            if guard is not None:
++                guard.capture(name, result)
+             return flag_unknown_args(self._normalize_handler_result(name, result), name, unknown, valid)
+         except ToolNotStarted as e:
+             logger.info("Tool %s not started: %s", name, e)

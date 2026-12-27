@@ -1,0 +1,7 @@
+name: ph_code_mode
+version: "0.2.0"
+description: "PLAY HARD CODE MODE — bounded read-only programs"
+provides_tools:
+  - ph_code_mode
+python_dependencies:
+  - jsonschema>=4.26,<5

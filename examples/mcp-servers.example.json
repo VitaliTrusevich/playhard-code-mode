@@ -1,0 +1,22 @@
+{
+  "mcp_servers": {
+    "shelf": {
+      "enabled": true,
+      "command": "/absolute/path/to/release/python/bin/python3.14",
+      "args": ["-B", "-P", "/absolute/path/to/verify-stdio.py", "--serve", "shelf"],
+      "env": {
+        "PYTHONHOME": "/absolute/path/to/release/python",
+        "PYTHONPATH": "/absolute/path/to/release/venv/lib/python3.14/site-packages"
+      }
+    },
+    "shipments": {
+      "enabled": true,
+      "command": "/absolute/path/to/release/python/bin/python3.14",
+      "args": ["-B", "-P", "/absolute/path/to/verify-stdio.py", "--serve", "shipments"],
+      "env": {
+        "PYTHONHOME": "/absolute/path/to/release/python",
+        "PYTHONPATH": "/absolute/path/to/release/venv/lib/python3.14/site-packages"
+      }
+    }
+  }
+}

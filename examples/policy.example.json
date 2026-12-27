@@ -1,0 +1,57 @@
+{
+  "home": "/absolute/path/to/colleague/hermes-profile",
+  "policy": {
+    "enabled": false,
+    "rules": {
+      "mcp__shelf__list_items": {
+        "read_only": true,
+        "json_result": true,
+        "path": [
+          "result",
+          "data"
+        ],
+        "fields": [
+          "id"
+        ],
+        "args": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "fixed": {}
+      },
+      "mcp__shipments__list_items": {
+        "read_only": true,
+        "json_result": true,
+        "path": [
+          "result",
+          "data"
+        ],
+        "fields": [
+          "id"
+        ],
+        "args": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "fixed": {}
+      }
+    },
+    "approved_programs": [
+      {
+        "source": "[count(call(\"mcp__shelf__list_items\",{})),count(call(\"mcp__shipments__list_items\",{}))]",
+        "calls": [
+          {
+            "name": "mcp__shelf__list_items",
+            "arguments": {}
+          },
+          {
+            "name": "mcp__shipments__list_items",
+            "arguments": {}
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -224,8 +224,7 @@ def verify_service_user(root, release, uid, group):
     return checks | {'bubblewrap_namespace': True}
 
 
-def provision_read_policy(uid, group, profile):
-    """Create the read-only default for one profile if it has no admin policy."""
+def policy_location(uid, group, profile):
     require(uid > 0 and pwd.getpwuid(uid).pw_gid == group, 'Use the service UID and primary GID')
     require(profile.is_absolute() and profile == profile.resolve(strict=True)
             and profile.is_dir() and profile.stat().st_uid == uid,
@@ -234,9 +233,18 @@ def provision_read_policy(uid, group, profile):
     protected_path(directory.parent)
     directory.mkdir(mode=0o755, exist_ok=True)
     protected_path(directory)
-    target = directory / f'{uid}.json'
-    policy = {'home': str(profile), 'policy': {'enabled': True, 'rules': {}, 'automatic_mcp_reads': True}}
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory) as stream:
+    return directory / f'{uid}.json'
+
+
+READ_DEFAULT = {'enabled': True, 'rules': {}, 'automatic_mcp_reads': True}
+TITLE_MODE = {'upservice_title_only': True}
+
+
+def provision_read_policy(uid, group, profile):
+    """Create the read-only default for one profile if it has no admin policy."""
+    target = policy_location(uid, group, profile)
+    policy = {'home': str(profile), 'policy': READ_DEFAULT}
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=target.parent) as stream:
         os.fchown(stream.fileno(), 0, group)
         os.fchmod(stream.fileno(), 0o640)
         json.dump(policy, stream)
@@ -248,6 +256,58 @@ def provision_read_policy(uid, group, profile):
         except FileExistsError:
             return 'existing_policy_preserved'
     return 'automatic_read_enabled'
+
+
+def set_title_policy(uid, group, profile, *, enabled, bundled=False):
+    """Toggle only the installer-owned policy shapes for this exact profile."""
+    target = policy_location(uid, group, profile)
+    lock = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(target, flags), 'rb') as stream:
+            meta = os.fstat(stream.fileno())
+            require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and meta.st_gid == group
+                    and meta.st_nlink == 1 and stat.S_IMODE(meta.st_mode) in (0o440, 0o640),
+                    'Unexpected policy ownership or permissions')
+            raw = stream.read(262145)
+        require(len(raw) <= 262144, 'Policy is too large')
+        document = json.loads(raw)
+        modes = [READ_DEFAULT, {**READ_DEFAULT, **TITLE_MODE},
+                 {**READ_DEFAULT, **TITLE_MODE, 'bundled_upservice_connector': True}]
+        require(set(document) == {'home', 'policy'} and document['home'] == str(profile)
+                and any(json.dumps(document['policy'], sort_keys=True) == json.dumps(mode, sort_keys=True)
+                        for mode in modes),
+                'This command preserves custom policies. Use the installer-generated read policy.')
+        policy = {**READ_DEFAULT, **TITLE_MODE} if enabled else READ_DEFAULT
+        if enabled and bundled:
+            policy['bundled_upservice_connector'] = True
+        if enabled:
+            ledger = profile / 'phcm-state'
+            if not os.path.lexists(ledger):
+                subprocess.run(['/usr/bin/setpriv', '--reuid', str(uid), '--regid', str(group),
+                                '--clear-groups', '--no-new-privs', '/usr/bin/mkdir', '-m', '0700', '--',
+                                str(ledger)], check=True)
+            info = ledger.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700,
+                    'Expected a service-owned phcm-state directory with mode 0700')
+        if document['policy'] == policy:
+            return
+        with tempfile.TemporaryDirectory(prefix='.phcm-policy-', dir=target.parent) as scratch:
+            candidate = Path(scratch) / 'policy.json'
+            with candidate.open('x', encoding='utf-8') as output:
+                os.fchown(output.fileno(), 0, group)
+                os.fchmod(output.fileno(), stat.S_IMODE(meta.st_mode))
+                json.dump({'home': str(profile), 'policy': policy}, output)
+                output.write('\n')
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(candidate, target)
+            os.fsync(lock)
+    finally:
+        os.close(lock)
+
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -265,6 +325,13 @@ def main():
     for command in ('activate', 'remove'):
         action = commands.add_parser(command)
         action.add_argument('release', help='Installed release digest')
+    for command in ('enable-upservice-title', 'disable-upservice-title'):
+        action = commands.add_parser(command)
+        action.add_argument('--uid', type=int, required=True)
+        action.add_argument('--profile', type=Path, required=True)
+        if command == 'enable-upservice-title':
+            action.add_argument('--bundled-connector', action='store_true',
+                                help='Use the included single-task connector if none is configured')
     diagnostics = commands.add_parser('diagnose')
     diagnostics.add_argument('--uid', type=int, help='Also check the runtime and Bubblewrap as this service UID')
     commands.add_parser('disable')
@@ -303,6 +370,7 @@ def main():
             require_traversal(releases, args.gid)
             active = active_release(root)
             checks = None
+            title_mode = None
             automatic_read = None
             release = getattr(args, 'release', None)
             require(release is None or DIGEST.fullmatch(release), 'Expected a lowercase SHA-256 digest')
@@ -334,6 +402,17 @@ def main():
                 verify_release(root, release, args.gid)
                 with tempfile.TemporaryDirectory(prefix='.retired-', dir=releases) as temp:
                     os.replace(releases / release, Path(temp) / 'release')
+            elif args.command in ('enable-upservice-title', 'disable-upservice-title'):
+                title_mode = args.command == 'enable-upservice-title'
+                if title_mode:
+                    require(active is not None, 'Install and activate the managed release first')
+                    release_payload = releases / active / 'payload'
+                    verify_release(root, active, args.gid)
+                    marker = release_payload / 'host/plugins/ph_code_mode/upservice-title-v1'
+                    require(marker.is_file() and marker.read_bytes() == b'phcm-upservice-title-v1\n',
+                            'The active release has no Upservice title-only capability')
+                set_title_policy(args.uid, args.gid, args.profile, enabled=title_mode,
+                                 bundled=getattr(args, 'bundled_connector', False))
             elif args.command == 'diagnose':
                 if active is not None:
                     verify_release(root, active, args.gid)
@@ -341,6 +420,8 @@ def main():
                     require(active is not None, 'There is no active release to check as the service user')
                     checks = verify_service_user(root, active, args.uid, args.gid)
             result = {'operation': args.command, 'active_release': active_release(root)}
+            if title_mode is not None:
+                result['upservice_title_enabled'] = title_mode
             if automatic_read is not None:
                 result['automatic_read'] = automatic_read
             if checks is not None:

@@ -96,7 +96,17 @@ def policy():
         core.require(0 < len(raw) == meta.st_size <= 262144, 'policy_size')
         doc = core.strict_json(raw.decode('utf-8'))
         core.require(set(doc) == {'home', 'policy'} and doc['home'] == str(get_hermes_home().resolve()), 'profile')
-        return doc['policy']
+        config = doc['policy']
+        if config.get('upservice_title_only') is True:
+            core.require(set(config) <= {'enabled', 'rules', 'automatic_mcp_reads', 'upservice_title_only',
+                                         'bundled_upservice_connector'}
+                         and config.get('enabled') is True and config.get('rules') == {}
+                         and config.get('automatic_mcp_reads') is True
+                         and type(config.get('bundled_upservice_connector', False)) is bool, 'title_policy')
+            return {**config, 'ordinary_changes': True, 'ordinary_upservice_titles': True,
+                    'mutations': {'upservice_tasks': {'read': 'upservice_tasks', 'kind': 'update',
+                                                     'fields': ['title']}}}
+        return config
     except FileNotFoundError:
         return disabled
     finally:
@@ -331,3 +341,6 @@ def register(ctx):
         from . import ordinary_adapter
         core.require(tool is not None and tool.active)
         ordinary_adapter.Route(ctx, config, tool)
+        if config.get('upservice_title_only') is True and config.get('bundled_upservice_connector') is True:
+            from . import upservice
+            upservice.register(ctx)

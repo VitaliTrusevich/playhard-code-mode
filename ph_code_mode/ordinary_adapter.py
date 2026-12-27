@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from contextvars import ContextVar
 import uuid
 
-from . import changes, core, issuer, ordinary, ordinary_contract
+from . import changes, core, issuer, ordinary, ordinary_contract, upservice
 from .core import require
 
 _current = ContextVar('phcm_stock', default=None)
@@ -41,6 +41,7 @@ class Route:
         from . import ingress
         self.ctx, self.tool = ctx, tool
         self.names = frozenset(config['mutations'])
+        self.upservice_title_only = config.get('upservice_title_only') is True
         self.handles = ExitStack()
         try:
             ingress.register_ordinary(self, config)
@@ -59,7 +60,7 @@ class Route:
 
     def batch(self, group, children):
         from .stock_executor import prepare
-        return prepare(self, group, children)
+        return prepare(self, None if self.upservice_title_only else group, children)
 
     def close(self):
         if getattr(self.ctx._manager, '_phcm_ordinary', None) is self:
@@ -85,9 +86,23 @@ class Route:
             if name not in self.names:
                 continue
             args = item.get('arguments')
+            if (name == upservice.NAME and self.upservice_title_only
+                    and (type(args) is not dict or args.get('action') not in upservice.READ_ACTIONS)):
+                return True
             if name != 'upservice_tasks' or type(args) is not dict or args.get('action') in ('create', 'update'):
                 return True
         return False
+
+    def allows_upservice_title(self, args):
+        # Use the binding owned by this registered route and this plugin namespace.
+        self.current()
+        binding = _current.get()
+        if not (self.upservice_title_only and upservice.matches_user_rename(args) and binding
+                and binding['route'] is self and binding['name'] == upservice.NAME
+                and binding['original'] == changes.canonical(args)):
+            return False
+        from . import policy
+        return core.encode(policy(), 262144) == self.snapshot
 
     def permits(self, function_name, function_args, tool_call_id, **kwargs):
         try:
@@ -96,6 +111,8 @@ class Route:
             binding = _current.get()
             require(binding['route'] is self and binding['name'] == function_name
                     and binding['call_id'] == tool_call_id and 'result' not in binding)
+            if function_name == upservice.NAME and self.upservice_title_only:
+                require(self.allows_upservice_title(function_args))
             final = _snapshot_catalog(tuple(kwargs[k] for k in _catalog))
             require(all(len(a) == len(b) and set(a) == set(b) for a, b in zip(final, binding['catalog'])))
             require(all(kwargs[k] == value for k, value in binding['ids'].items()))
@@ -131,6 +148,8 @@ def dispatch(request, *, proceed, session_id, task_id, turn_id, tool_call_id, en
         route.current()
         name = item['name']
         require(name in route.names)
+        if name == upservice.NAME and route.upservice_title_only:
+            require(upservice.matches_user_rename(item['arguments']))
         rules = core.strict_json(route.snapshot.decode())['mutations']
         contract = ordinary_contract.parse(name, rules[name])
         if name != 'upservice_tasks' and not (name.startswith('mcp__') and name.endswith(('__update', '__create'))):
@@ -251,9 +270,15 @@ def middleware(bind, config):
             if tool_name not in rules or calls._phcm_active.get() is not None:
                 return next_call()
             binding = _current.get()
-            if binding is None and tool_name == 'upservice_tasks' and original_args.get('action') not in ('create', 'update'):
+            native_reads = upservice.READ_ACTIONS if config.get('upservice_title_only') is True else None
+            if binding is None and tool_name == upservice.NAME:
+                def read_only(args):
+                    action = args.get('action')
+                    return action in native_reads if native_reads is not None else action not in ('create', 'update')
+
+                require(read_only(original_args))
                 def passthrough(actual, detached, proceed):
-                    require(actual == tool_name and detached.get('action') not in ('create', 'update'))
+                    require(actual == tool_name and read_only(detached))
                     return proceed()
                 with calls.phcm_observe(passthrough):
                     return next_call()

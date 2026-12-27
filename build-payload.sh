@@ -22,7 +22,8 @@ git init --quiet "$work/host"
 git -C "$work/host" fetch --quiet --depth=1 "$upstream" "$revision"
 git -C "$work/host" archive FETCH_HEAD | tar -xf - --directory "$payload/host"
 (cd "$payload/host" && git apply --check "$source_dir/hermes-host.patch" &&
-    git apply "$source_dir/hermes-host.patch")
+    git apply "$source_dir/hermes-host.patch" &&
+    git apply "$source_dir/managed-default.patch")
 cp -R -- "$source_dir/ph_code_mode" "$payload/host/plugins/"
 touch "$payload/host/.phcm-managed-release"
 

@@ -7,7 +7,7 @@ import os
 import stat
 import threading
 
-from . import bridge, core, linked
+from . import bridge, core, discovery, linked
 
 LOCK = threading.BoundedSemaphore(1)
 LOG = logging.getLogger('phcm.audit')
@@ -108,7 +108,7 @@ def audit(event):
     LOG.info('%s', core.encode(event).decode())
 
 
-def guarded_host(config, args, scope):
+def guarded_host(config, args, scope, *, automatic_names=frozenset()):
     definitions, scoped, dispatch = host(scope)
     snapshot = core.encode(config, 262144)
     programs = config.get('approved_programs', [])
@@ -130,6 +130,8 @@ def guarded_host(config, args, scope):
     route = routes.get(args.get('source')) if running else None
     step = 0
     methods = set()
+    if running and route is None and config.get('automatic_mcp_reads') is True:
+        discovery.require_independent_calls(args.get('source'))
 
     def check():
         core.require(core.encode(policy(), 262144) == snapshot, 'policy_changed')
@@ -141,7 +143,7 @@ def guarded_host(config, args, scope):
                          json.dumps(request, sort_keys=True, allow_nan=False) == route[step], 'route')
         elif running:
             methods.add(request['calls'][0]['name'])
-            core.require(len(methods) == 1, 'route')
+            core.require(len(methods) == 1 or methods <= automatic_names, 'route')
         check()
         core.check_dispatch_deadline()
         result = dispatch(tool, request, **kw)
@@ -183,12 +185,24 @@ def handle(args, **kw):
                 core.require(core.encode(policy(), 262144) == snapshot, 'policy_changed')
 
             return core.encode(apply(ticket, scope, fresh, change_store()), 16384).decode()
-        guarded, check = guarded_host(config, args, scope)
+        automatic_names = set()
+        if config.get('automatic_mcp_reads') is True:
+            guarded, check = guarded_host(config, args, scope, automatic_names=automatic_names)
+        else:
+            guarded, check = guarded_host(config, args, scope)
         def finish(out):
             check()
             return core.encode(out, 16384).decode()
         rules = config['rules']
         core.require(type(rules) is dict, 'rules')
+        if config.get('automatic_mcp_reads') is True:
+            definitions, scoped, _ = guarded
+            defs = definitions(enabled_toolsets=scope['enabled_toolsets'],
+                               disabled_toolsets=scope['disabled_toolsets'],
+                               quiet_mode=True, skip_tool_search_assembly=True) or []
+            generated = discovery.rules_for(defs, scoped(defs))
+            automatic_names.update(generated.keys() - rules.keys())
+            rules = {**generated, **rules}
         has_linked = 'linked' in config
         if has_linked and (args.get('op') == 'linked' or rules == {}):
             discover = args == {'op':'search'}
@@ -297,7 +311,13 @@ def register(ctx):
     config = policy()
     # The pinned host requires the wrapper itself in the assembled catalog.
     # Keep its name, parameters and safety guidance stable for the whole session.
-    if config.get('compact_schema') is True and 'linked' not in config:
+    if config.get('automatic_mcp_reads') is True:
+        schema['description'] = (
+            'Use for counts, lists and comparisons from trusted MCPs already available in this turn. '
+            'Start with op=search to find the read methods, then use their exact names. '
+            'Use op=auto metric=count for an advertised count; use op=run to project and combine records. '
+            + _READ_USAGE + ' ' + _SAFETY)
+    elif config.get('compact_schema') is True and 'linked' not in config:
         schema['description'] = (
             'Large reads, aggregates or all pages: first op=search without query for scope and usage. '
             + _SAFETY)

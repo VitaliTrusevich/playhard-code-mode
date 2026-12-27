@@ -127,6 +127,11 @@ def project(data, rule):
             parents.append(data['meta'])
         data = data[key]
     require(type(data) is list and len(data) <= 500, 'shape')
+    check_complete(parents, len(data))
+    return _select(data, rule['fields'])
+
+
+def check_complete(parents, size):
     flags = ('next_offset', 'nextOffset', 'next', 'next_cursor', 'nextCursor', 'has_more', 'hasMore', 'truncated',
              'error', 'errors', 'isError', 'refusal', 'partial', 'next_page_token', 'preview_truncated')
     for obj in parents:
@@ -135,8 +140,7 @@ def project(data, rule):
         require(all(obj.get(k) is None for k in ('next_offset','nextOffset')), 'partial')
         for k in ('count', 'total', 'total_count', 'result_count'):
             if k in obj:
-                require(type(obj[k]) is int and obj[k] == len(data), 'partial')
-    return _select(data, rule['fields'])
+                require(type(obj[k]) is int and obj[k] == size, 'partial')
 
 
 def _select(data, fields):
@@ -201,7 +205,11 @@ class Broker:
         return result.result(timeout=0)
 
     def project_response(self, name, args, data):
-        return project(data, self.rules[name])
+        rule = self.rules[name]
+        if rule.get('automatic_read') is True:
+            from . import discovery
+            return discovery.project(data)
+        return project(data, rule)
 
     def __call__(self, name, args, *, projection=None):
         start = time.monotonic()

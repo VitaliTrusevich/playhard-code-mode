@@ -28,7 +28,7 @@ def serve(source):
     app.run(transport='stdio')
 
 
-def verify():
+def verify(automatic=False):
     from hermes_cli.config import load_config
     from hermes_cli.plugins import discover_plugins
     from tools import calls, deferral, schemas
@@ -67,6 +67,20 @@ def verify():
 
     discovery = run('ph_code_mode', {'op': 'search'})
     assert set(discovery.get('matches', {})) == set(targets), discovery
+    if automatic:
+        assert module.policy().get('automatic_mcp_reads') is True
+        assert excluded not in discovery['matches']
+        from plugins.ph_code_mode.discovery import project, require_independent_calls
+        for rejected, arg in (
+            (project, {'result': {'items': [{'id': 1}], 'meta': {'has_more': True, 'total': 3}}}),
+            (require_independent_calls, f'a=call("{targets[0]}",{{}})\ncall("{targets[1]}",{{"id":a[0]["id"]}})'),
+        ):
+            try:
+                rejected(arg)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('An incomplete or cross-service source was accepted')
     results = {}
     for name, count in zip(targets, (3, 2)):
         assert discovery['matches'][name]['auto'] == ['count']
@@ -85,6 +99,7 @@ def verify():
     combined = run('ph_code_mode', {'op': 'run', 'source': COMBINED})
     assert combined.get('value') == [3, 2], combined
     assert 'error' in run('ph_code_mode', {'op': 'run', 'source': COMBINED}, disabled)
+    assert 'error' in run('ph_code_mode', {'op': 'run', 'source': f'call({json.dumps(excluded)},{{}})'})
     print(json.dumps(dict(transport='stdio', no_connector_code_changes=True, code_mode=results,
                           combined_counts=combined['value'], read_only_hint_enforced=True,
                           session_toolset_enforced=True)))
@@ -93,8 +108,9 @@ def verify():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serve', choices=('shelf', 'shipments'))
+    parser.add_argument('--automatic', action='store_true')
     args = parser.parse_args()
     if args.serve:
         serve(args.serve)
     else:
-        verify()
+        verify(args.automatic)

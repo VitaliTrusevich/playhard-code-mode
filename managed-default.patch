@@ -1,0 +1,13 @@
+--- a/hermes_cli/plugins_discovery.py
++++ b/hermes_cli/plugins_discovery.py
+@@ -367,6 +367,10 @@
+         # invocation. A deferred loader keeps every platform available on first use.
+         if manifest.kind == "platform":
+             return ManifestGate("defer")
++    if (lookup_key == "ph_code_mode" and manifest.source == "bundled"
++            and (Path(__file__).resolve().parents[1] / ".phcm-managed-release").is_file()
++            and phcm_source_allowed(manifest)):
++        return ManifestGate("load")
+     if not plugin_listed(names, enabled):
+         return _placeholder(
+             f"not enabled in config (run `hermes plugins enable {lookup_key}` to activate)", logging.DEBUG,

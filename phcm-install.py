@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import pwd
 import re
 import shutil
 import stat
@@ -223,6 +224,31 @@ def verify_service_user(root, release, uid, group):
     return checks | {'bubblewrap_namespace': True}
 
 
+def provision_read_policy(uid, group, profile):
+    """Create the read-only default for one profile if it has no admin policy."""
+    require(uid > 0 and pwd.getpwuid(uid).pw_gid == group, 'Use the service UID and primary GID')
+    require(profile.is_absolute() and profile == profile.resolve(strict=True)
+            and profile.is_dir() and profile.stat().st_uid == uid,
+            'Use the canonical Hermes profile directory owned by the service UID')
+    directory = Path('/etc/playhard-code-mode')
+    protected_path(directory.parent)
+    directory.mkdir(mode=0o755, exist_ok=True)
+    protected_path(directory)
+    target = directory / f'{uid}.json'
+    policy = {'home': str(profile), 'policy': {'enabled': True, 'rules': {}, 'automatic_mcp_reads': True}}
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory) as stream:
+        os.fchown(stream.fileno(), 0, group)
+        os.fchmod(stream.fileno(), 0o640)
+        json.dump(policy, stream)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+        try:
+            os.link(stream.name, target)
+        except FileExistsError:
+            return 'existing_policy_preserved'
+    return 'automatic_read_enabled'
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', required=True, type=Path, help='Dedicated absolute installation directory')
@@ -233,6 +259,9 @@ def main():
         action.add_argument('release', help='Trusted SHA-256 of the integrity manifest')
         action.add_argument('payload', type=Path)
         action.add_argument('manifest', type=Path)
+        if command in ('install', 'update'):
+            action.add_argument('--uid', type=int)
+            action.add_argument('--profile', type=Path)
     for command in ('activate', 'remove'):
         action = commands.add_parser(command)
         action.add_argument('release', help='Installed release digest')
@@ -250,6 +279,8 @@ def main():
         ):
             require(all(os.access(path, os.X_OK) for path in ('/usr/bin/bwrap', '/usr/bin/prlimit', '/usr/bin/python3')),
                     'Missing Bubblewrap, prlimit or system Python')
+        if args.command in ('install', 'update'):
+            require((args.uid is None) == (args.profile is None), 'Use --uid and --profile together')
         root = args.root
         require(root.is_absolute() and root == root.resolve(), 'Use a canonical absolute installation directory')
         protected_path(root.parent)
@@ -272,6 +303,7 @@ def main():
             require_traversal(releases, args.gid)
             active = active_release(root)
             checks = None
+            automatic_read = None
             release = getattr(args, 'release', None)
             require(release is None or DIGEST.fullmatch(release), 'Expected a lowercase SHA-256 digest')
             if args.command in ('install', 'stage', 'update'):
@@ -280,9 +312,12 @@ def main():
                 if args.command == 'update':
                     require(active is not None, 'Use install or activate if the installation is disabled')
                 publish(root, args.payload, args.manifest, release, args.gid)
-                if args.command != 'stage' and active != release:
-                    if active is not None:
-                        require_inactive(root, active)
+                switching = args.command != 'stage' and active != release
+                if switching and active is not None:
+                    require_inactive(root, active)
+                if args.command in ('install', 'update') and args.uid is not None:
+                    automatic_read = provision_read_policy(args.uid, args.gid, args.profile)
+                if switching:
                     select_release(root, release)
             elif args.command == 'activate':
                 verify_release(root, release, args.gid)
@@ -306,6 +341,8 @@ def main():
                     require(active is not None, 'There is no active release to check as the service user')
                     checks = verify_service_user(root, active, args.uid, args.gid)
             result = {'operation': args.command, 'active_release': active_release(root)}
+            if automatic_read is not None:
+                result['automatic_read'] = automatic_read
             if checks is not None:
                 result['service_user_checks'] = checks
             print(json.dumps(result))

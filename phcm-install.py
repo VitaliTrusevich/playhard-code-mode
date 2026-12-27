@@ -273,6 +273,8 @@ def main():
     for command in ('activate', 'remove'):
         action = commands.add_parser(command)
         action.add_argument('release', help='Installed release digest')
+        if command == 'activate':
+            action.add_argument('--expect-current', help='Refuse to replace a different active release')
     diagnostics = commands.add_parser('diagnose')
     diagnostics.add_argument('--uid', type=int, help='Also check the runtime and Bubblewrap as this service UID')
     commands.add_parser('disable')
@@ -328,6 +330,8 @@ def main():
                 if switching:
                     select_release(root, release)
             elif args.command == 'activate':
+                require(args.expect_current is None or args.expect_current == active,
+                        'Active release changed before activation')
                 verify_release(root, release, args.gid)
                 if active != release:
                     if active is not None:

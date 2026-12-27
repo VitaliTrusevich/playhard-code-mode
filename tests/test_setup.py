@@ -151,5 +151,99 @@ class TestSetup(unittest.TestCase):
         svc.ctl.assert_not_called()
 
 
+    def managed_gateway(self):
+        svc = self.gateway()
+        svc.installed = True
+        svc.uid = 1100
+        svc.original.write_text('before-first-install')
+        old, new = 'a'*64, 'b'*64
+        self.upgrade = (old,new)
+        selector = svc.base / 'current'
+        def select(name):
+            selector.unlink(missing_ok=True)
+            selector.symlink_to(f'releases/{name}/payload')
+        select(old)
+        def manage(cmd, *args):
+            if cmd == 'activate':
+                self.assertEqual(args[1], '--expect-current')
+                svc.require_current(args[2])
+                select(args[0])
+            else:
+                self.assertEqual(cmd, 'diagnose')
+            return {}
+        svc.manage = Mock(side_effect=manage)
+        return svc
+
+    def test_upgrade_preserves_first_launcher_and_dropin(self):
+        svc = self.managed_gateway()
+        svc.switch(True, 'match', lambda _: None, self.upgrade)
+        svc.require_current(self.upgrade[1])
+        self.assertEqual(svc.original.read_text(), 'before-first-install')
+        svc.change.assert_not_called()
+        self.assertEqual([c.args[0] for c in svc.ctl.call_args_list], ['stop','start'])
+        svc.ready.assert_called_once_with(True)
+
+    def test_upgrade_recovers_previous_managed_release(self):
+        svc = self.managed_gateway()
+        svc.probe.side_effect = service.CheckError('MCP unavailable')
+        steps = []
+        with self.assertRaisesRegex(service.CheckError, 'MCP unavailable'):
+            svc.switch(True, 'match', steps.append, self.upgrade)
+        svc.require_current(self.upgrade[0])
+        self.assertEqual(steps[-1], 'restored')
+        self.assertEqual([c.args[0] for c in svc.ctl.call_args_list], ['stop','start','stop','start'])
+        self.assertEqual([c.args[0] for c in svc.ready.call_args_list], [True,True])
+        self.assertEqual(svc.original.read_text(), 'before-first-install')
+        svc.change.assert_not_called()
+
+    def test_upgrade_activation_failure_after_selector_change(self):
+        svc = self.managed_gateway()
+        manage = svc.manage.side_effect
+        def interrupted(cmd, *args):
+            result = manage(cmd,*args)
+            if cmd == 'activate' and args[0] == self.upgrade[1]:
+                raise TimeoutError('activation timeout')
+            return result
+        svc.manage.side_effect = interrupted
+        with self.assertRaises(TimeoutError):
+            svc.switch(True, 'match', lambda _: None, self.upgrade)
+        svc.require_current(self.upgrade[0])
+        svc.ready.assert_called_once_with(True)
+
+    def test_unexpected_active_release_never_stops_service(self):
+        svc = self.managed_gateway()
+        with self.assertRaises(service.CheckError):
+            svc.switch(True, 'match', lambda _: None, self.upgrade[::-1])
+        svc.ctl.assert_not_called()
+
+
+
+    def test_another_selector_during_probe_is_not_confirmed_or_replaced(self):
+        svc = self.managed_gateway()
+        def drift():
+            link = svc.base / 'current'
+            link.unlink()
+            link.symlink_to(svc.payload('c'*64).relative_to(svc.base))
+        svc.probe.side_effect = drift
+        steps = []
+        with self.assertRaisesRegex(service.CheckError, 'active release changed'):
+            svc.switch(True, 'match', steps.append, self.upgrade)
+        svc.require_current('c'*64)
+        self.assertEqual(steps[-1], 'recovering')
+        self.assertEqual([c.args[0] for c in svc.ctl.call_args_list], ['stop','start'])
+
+    def test_plugin_digest_includes_names_and_contents(self):
+        folder = self.plugin.parent
+        before = service.plugin_digest(folder)
+        self.plugin.rename(folder/'renamed')
+        self.assertNotEqual(before, service.plugin_digest(folder))
+        (folder/'renamed').rename(self.plugin)
+        self.plugin.write_text('modified')
+        self.assertNotEqual(before, service.plugin_digest(folder))
+        (folder/'link').symlink_to(self.plugin)
+        with self.assertRaises(service.CheckError):
+            service.plugin_digest(folder)
+
+
 if __name__ == '__main__':
     unittest.main()

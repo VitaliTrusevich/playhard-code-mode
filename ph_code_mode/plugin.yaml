@@ -1,5 +1,5 @@
 name: ph_code_mode
-version: "0.4.0"
+version: "0.4.1"
 description: "PLAY HARD CODE MODE — bounded read-only MCP programs"
 provides_tools:
   - ph_code_mode

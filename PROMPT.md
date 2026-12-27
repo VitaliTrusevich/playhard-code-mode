@@ -1,4 +1,4 @@
-Установи PLAY HARD CODE MODE v0.4.0 для своего текущего профиля Hermes. Разрешаю сейчас собрать отдельную версию Hermes, переключить на неё эту службу с коротким перезапуском и при сбое вернуть прежний запуск. Сохрани мои настройки, плагины, MCP и их права. Через Code Mode разрешено только чтение.
+Установи PLAY HARD CODE MODE v0.4.1 для текущего профиля Hermes. Если уже работает стандартная v0.4.0, обнови её тем же установщиком. Разрешаю сейчас собрать отдельную версию Hermes, переключить на неё эту службу с коротким перезапуском и при сбое вернуть прежний запуск. Сохрани мои настройки, плагины, MCP и их права. Через Code Mode разрешено только чтение.
 
 На сервере этого бота выполни весь блок целиком одним вызовом терминала. Временный каталог очищается при выходе из него. Используй реальный HERMES_HOME и ID этого личного чата из доверенных данных сеанса. Если этих переменных нет в терминале, подставь проверенные значения. Не угадывай их. При нехватке прав или несовместимости остановись и сообщи причину. Не меняй права, защиту сервера или YAML. Не выводи секреты.
 
@@ -8,8 +8,8 @@ set -eu
 d=$(mktemp -d)
 trap 'rm -f -- "$d/setup.pyz"; rmdir -- "$d"' EXIT
 cd "$d"
-curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 90 https://github.com/VitaliTrusevich/playhard-code-mode/releases/download/v0.4.0/phcm-setup.pyz -o setup.pyz
-echo '9291fa5b416be6450af84a2de3080a794e5d1a31244008a395211fbd27011c29  setup.pyz' | sha256sum -c -
+curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 90 https://github.com/VitaliTrusevich/playhard-code-mode/releases/download/v0.4.1/phcm-setup.pyz -o setup.pyz
+echo '31c44375a44b7ad2c2656a14742ff24976c0cc591c2af210680f583a58b43ba3  setup.pyz' | sha256sum -c -
 /usr/bin/python3 -I -B setup.pyz --profile "$HERMES_HOME" --chat "$HERMES_SESSION_CHAT_ID"
 ```
 

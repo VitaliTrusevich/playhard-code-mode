@@ -19,6 +19,9 @@ HERE = Path(__file__).resolve().parent
 PY = ['/usr/bin/python3', '-I', '-B']
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root'}
 JOB = 'zz-playhard-code-mode.conf'
+# sha256 of the sorted (filename, NUL, binary file digest) entries in v0.4.0.
+# Only the previous public managed plugin is eligible for unattended updates.
+PREVIOUS_PLUGIN = '0cfd716dd1097a51dbf011fcf2bee6195ae7e704f731da67604b3af60e7fd750'
 
 
 class CheckError(Exception):
@@ -38,6 +41,14 @@ def run(argv, *, timeout=40, env=ENV, **kwargs):
 def digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def plugin_digest(folder):
+    result = hashlib.sha256()
+    for item in sorted(folder.iterdir()):
+        require(stat.S_ISREG(item.lstat().st_mode), 'unexpected plugin entry')
+        result.update(item.name.encode() + b'\0' + bytes.fromhex(digest(item)))
+    return result.hexdigest()
 
 
 def protected(path):
@@ -269,8 +280,8 @@ class Service:
                     stable = None
         raise CheckError('gateway or Telegram readiness timed out')
 
-    def probe(self, *args):
-        runtime = self.base / 'current'
+    def probe(self, *args, runtime=None):
+        runtime = runtime or self.base / 'current'
         text = run([str(runtime / 'python/bin/python3.14'), '-I', '-B', '-S', str(HERE / 'probe.py'),
                     str(runtime.resolve(strict=True)), *args], env=self.probe_env,
                    timeout=120, **self.options)
@@ -292,13 +303,43 @@ class Service:
                 self.manage('install', digest(manifest), str(result / 'payload'), str(manifest),
                             '--uid', str(self.uid), '--profile', str(self.home))
         progress('diagnostics')
-        self.manage('diagnose', '--uid', str(self.uid))
+        active = self.manage('diagnose', '--uid', str(self.uid))['active_release']
         self.check_policy()
         require(self.policy.exists(), 'missing profile policy')
-        # Only reuse a previously verified copy of this exact source release.
-        for src in (HERE / 'ph_code_mode').iterdir():
-            require(digest(src) == digest(self.base / 'current/host/plugins/ph_code_mode' / src.name),
-                    'existing runtime has a different Code Mode version')
+        wanted = plugin_digest(HERE / 'ph_code_mode')
+        current = plugin_digest(self.base / 'current/host/plugins/ph_code_mode')
+        if current == wanted:
+            return None
+        require(self.installed and current == PREVIOUS_PLUGIN,
+                'automatic update requires the unmodified managed v0.4.0 plugin')
+        self.require_current(active)
+        require(Path(f'/proc/{self.pid}/exe').resolve(strict=True).is_relative_to(
+                (self.base / 'current/python').resolve(strict=True)), 'unexpected running release')
+        progress('building')
+        with tempfile.TemporaryDirectory(dir='/opt', prefix='.phcm-build-') as private:
+            result = build(Path(private), self.uid, self.gid)
+            manifest = result / 'integrity.json'
+            candidate = digest(manifest)
+            progress('staging')
+            staged = self.manage('stage', candidate, str(result / 'payload'), str(manifest))
+            require(staged['active_release'] == active, 'active release changed while staging')
+        require(plugin_digest(self.payload(candidate) / 'host/plugins/ph_code_mode') == wanted,
+                'staged plugin mismatch')
+        return active, candidate
+
+    def payload(self, release):
+        require(re.fullmatch('[0-9a-f]{64}', release), 'invalid managed release')
+        return self.base / 'releases' / release / 'payload'
+
+    def require_current(self, release):
+        require((self.base / 'current').readlink() == self.payload(release).relative_to(self.base),
+                'active release changed')
+
+    def activate(self, old, new):
+        self.manage('activate', new, '--expect-current', old)
+        self.require_current(new)
+        self.manage('diagnose', '--uid', str(self.uid))
+        self.require_current(new)
 
     def idle(self):
         for _ in range(90):
@@ -310,12 +351,17 @@ class Service:
             time.sleep(2)
         raise CheckError('active request, no restart attempted')
 
-    def switch(self, target, fingerprint, progress):
+    def switch(self, target, fingerprint, progress, upgrade=None):
+        prior = True if upgrade else not target
+        if upgrade:
+            old, new = upgrade
+            require(self.installed and target, 'invalid update')
+            self.require_current(old)
         self.idle()
         self.check_policy()
         require(self.profile('digest')['hash'] == fingerprint, 'profile changed during installation')
         require(self.show() == self.before and not self.state()['busy'], 'service changed or busy')
-        if target:
+        if target and not upgrade:
             protected(self.base)
             with tempfile.NamedTemporaryFile(dir=self.base, delete=False, mode='w') as stream:
                 stream.write(self.signature)
@@ -325,7 +371,9 @@ class Service:
         changed = False
         progress('switching')
         try:
-            self.confirm(not target)
+            self.confirm(prior)
+            if upgrade:
+                self.require_current(old)
             require(not self.state()['busy'], 'new work arrived')
             self.ctl('stop', self.unit, timeout=360)
             stopped = self.show()
@@ -335,36 +383,60 @@ class Service:
             require(stopped['MainPID'] == '0' and (stopped['ActiveState'] == 'inactive' or unmarked),
                     'original service did not stop')
             require(self.profile('digest')['hash'] == fingerprint, 'profile changed on stop')
-            self.change('add' if target else 'remove')
-            changed = True
-            self.ctl('daemon-reload')
+            if upgrade:
+                # The original unit signature and launcher override must survive the update.
+                self.activate(old, new)
+            else:
+                self.change('add' if target else 'remove')
+                changed = True
+                self.ctl('daemon-reload')
             self.confirm(target)
             self.check_policy()
             require(self.profile('digest')['hash'] == fingerprint, 'profile drift before service start')
+            if upgrade:
+                self.require_current(new)
             self.ctl('start', self.unit, timeout=200)
             self.ready(target)
+            if upgrade:
+                self.require_current(new)
             if target:
                 self.probe()
+            if upgrade:
+                self.require_current(new)
             self.check_policy()
             require(self.profile('digest')['hash'] == fingerprint, 'profile changed on startup')
         except BaseException:
             progress('recovering')
-            if changed:
+            if upgrade:
+                # Activation may have committed before its client timed out.
+                if (self.base / 'current').readlink() == self.payload(new).relative_to(self.base):
+                    self.confirm(True)
+                    self.require_current(new)
+                    self.ctl('stop', self.unit, timeout=360)
+                    self.activate(new, old)
+                self.require_current(old)
+            elif changed:
                 if self.show()['ActiveState'] not in ('inactive', 'failed'):
                     self.confirm(target)
                     self.ctl('stop', self.unit, timeout=360)
                 self.change('remove' if target else 'add')
                 self.ctl('daemon-reload')
-            self.confirm(not target)
+            self.confirm(prior)
             self.check_policy()
             require(self.profile('digest')['hash'] == fingerprint, 'profile drift before service start')
+            if upgrade:
+                self.require_current(old)
             try:
                 self.ctl('start', self.unit, timeout=200)
-                self.ready(not target)
+                self.ready(prior)
+                if upgrade:
+                    self.require_current(old)
                 self.check_policy()
                 require(self.profile('digest')['hash'] == fingerprint, 'restored service, check saved profile')
             except BaseException:
-                self.confirm(not target)
+                if upgrade:
+                    self.require_current(old)
+                self.confirm(prior)
                 self.ctl('stop', self.unit, timeout=360)
                 raise
             progress('restored')
@@ -386,7 +458,7 @@ def execute(home, uid, chat, action, mode):
             except subprocess.SubprocessError:
                 raise CheckError('Bubblewrap cannot start for this service account')
         return
-    result = {'version': '0.4.0', 'action': action}
+    result = {'version': '0.4.1', 'action': action}
     def progress(step, **facts):
         result.update(stage=step, **facts)
         temp = HERE / '.result'
@@ -404,8 +476,9 @@ def execute(home, uid, chat, action, mode):
     progress('preparing')
     try:
         initial = runner.profile('digest')['hash']
-        if target:
-            runner.prepare(progress)
+        upgrade = runner.prepare(progress) if target else None
+        if upgrade:
+            progress('upgrade_staged', previous_release=upgrade[0], candidate_release=upgrade[1])
         require(initial == runner.profile('digest')['hash'], 'profile changed during setup')
         progress('backing_up')
         copy = runner.profile('backup')
@@ -413,14 +486,14 @@ def execute(home, uid, chat, action, mode):
         require(copy['hash'] == initial, 'profile changed during backup')
         if target:
             progress('checking_plugins_and_mcp')
-            facts = runner.probe()
+            facts = runner.probe(runtime=runner.payload(upgrade[1]) if upgrade else None)
             progress('verified', **facts)
-        if runner.installed != target:
-            runner.switch(target, initial, progress)
+        if runner.installed != target or upgrade:
+            runner.switch(target, initial, progress, upgrade)
         else:
             runner.ready(target)
             require(initial == runner.profile('digest')['hash'], 'profile changed on verification')
-        message = ('Code Mode 0.4.0 установлен. Telegram подключён. Настройки и файлы плагинов совпали. '
+        message = ('Code Mode 0.4.1 установлен. Telegram подключён. Настройки и файлы плагинов совпали. '
                    f'Проверено MCP-серверов — {facts["mcp"]}. Методов с пометкой чтения — {facts["eligible"]}.'
                    if target else 'Прежний запуск Hermes восстановлен. Telegram подключён.')
         progress('installed' if target else 'rolled_back', profile_unchanged=True)

@@ -69,6 +69,14 @@ def verify(automatic=False):
     assert set(discovery.get('matches', {})) == set(targets), discovery
     if automatic:
         assert module.policy().get('automatic_mcp_reads') is True
+        assert set(module.SCHEMA['parameters']['properties']['op']['enum']) == {
+            'search', 'run', 'page_count', 'auto'}
+        assert 'error' in run('ph_code_mode', {'op': 'apply'})
+        native_name = 'synthetic_native_tool'
+        native_schema = {'type': 'object', 'additionalProperties': False}
+        native_rule = {'args': native_schema, 'read_only': True, 'fields': ['id'], 'path': ['data']}
+        assert not module.core.catalog([{'name': native_name, 'parameters': native_schema}],
+                                       {native_name}, {native_name: native_rule})
         assert excluded not in discovery['matches']
         from plugins.ph_code_mode.discovery import project, require_independent_calls
         for rejected, arg in (

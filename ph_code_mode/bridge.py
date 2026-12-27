@@ -13,8 +13,8 @@ def trusted_read(name, server, hints):
 
 
 def admitted(name):
-    if name == 'upservice_tasks':
-        return True  # Explicit action check in core.authorize.
+    if not name.startswith('mcp__'):
+        return False
     from tools.mcp import policy
     store = policy._store
     server = store.tool_server_names.get(name)

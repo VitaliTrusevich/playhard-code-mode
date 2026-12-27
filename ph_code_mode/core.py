@@ -71,7 +71,7 @@ def catalog(defs, granted, rules):
         name = item.get('name', '')
         if counts[name] != 1 or name not in granted or not valid_rule(rules.get(name)):
             continue
-        if name != 'upservice_tasks' and not re.fullmatch('mcp__[a-zA-Z0-9_-]+__[a-zA-Z0-9_-]+', name):
+        if not re.fullmatch('mcp__[a-zA-Z0-9_-]+__[a-zA-Z0-9_-]+', name):
             continue
         if isinstance(item.get('parameters'), dict):
             if 'response_contract' in rules[name]:
@@ -92,8 +92,6 @@ def authorize(name, args, available, rules):
         require(not any(k in raw for k in (b'"$ref"', b'"$dynamicRef"', b'"$recursiveRef"', b'"$schema"')
                         if k != b'"$schema"' or raw.count(k) > int('$schema' in schema)), 'reference')
         require(Validator(schema).is_valid(args), 'arguments')
-    if name == 'upservice_tasks':
-        require(args.get('action') in ('get', 'list') and 'data' not in args, 'denied')
     if 'response_contract' in rules[name]:
         contract, arg = _lookup(name, rules[name], available[name])
         require(arg in args)
